@@ -11,7 +11,7 @@
 #   podman-compose run --rm cephadm bootstrap --mon-ip 192.168.1.10
 #
 # Override the default image without rebuilding:
-#   CEPHADM_IMAGE=quay.ceph.io/ceph-ci/ceph:main docker compose run --rm cephadm version
+#   CEPHADM_IMAGE=cephadm:latest docker compose run --rm cephadm version
 #
 # Notes:
 #   * All host paths listed under volumes must exist before starting the
@@ -24,9 +24,8 @@
 services:
   cephadm:
     build:
-      # Build context is the repository root so COPY src/cephadm/ works.
-      context: ../..
-      dockerfile: src/cephadm/Containerfile
+      context: .
+      dockerfile: Containerfile
     image: "${CEPHADM_IMAGE:-cephadm:latest}"
 
     # Never keep a stopped container – cephadm is a run-and-exit tool.

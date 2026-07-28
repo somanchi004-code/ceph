@@ -6,49 +6,29 @@
 #
 # Run: see container-run.sh for the required flags and bind-mounts.
 #
-# Base image: uses the official Ceph image which already contains all Ceph
-# binaries (ceph, ceph-volume, ceph-osd, ceph-mon, …).  A plain OS base image
-# can be used instead if you install the ceph packages yourself.
-FROM quay.ceph.io/ceph-ci/ceph:main
+# Base image: Red Hat Universal Base Image 10 (minimal).  Using a lean OS base
+# avoids pulling the full Ceph CI image (~several GB) and lets the cephadm RPM
+# declare its own runtime dependencies via its spec file.
+FROM registry.access.redhat.com/ubi10/ubi-minimal:latest
 
-# Install tools that cephadm needs on the host but that may be absent from the
-# base Ceph image.  Many of these are already present; the list is kept
-# explicit so the image is self-contained regardless of base image changes.
-RUN dnf install -y \
-        # systemd / D-Bus client tools
-        systemd \
-        dbus-tools \
-        # NTP (cephadm can deploy/check chrony)
-        chrony \
-        # network inspection
-        iproute \
-        hostname \
-        # block-device / OSD tooling
-        lvm2 \
-        util-linux \
-        # SMART / drive health
-        smartmontools \
-        # firewall management (optional but used by cephadm)
-        firewalld \
-        # misc utilities used by cephadm
-        procps-ng \
-        openssh-clients \
-        rsync \
-        udev \
-        # container engine client – cephadm resolves 'podman'/'docker' from
-        # PATH at startup; without the binary the daemon fails even for
-        # read-only subcommands.  podman is used in remote mode so that all
-        # container operations are forwarded to the host daemon via the socket
-        # bind-mounted by container-run.sh.
+# Enable EPEL-like or CRB repos if needed, then install cephadm and the
+# container engine client it needs at runtime.
+#
+# cephadm RPM dependencies (lvm2, python3, smartmontools, chrony, etc.) are
+# pulled in automatically by the RPM spec.  Only add packages here that are
+# not already covered by the RPM deps.
+#
+# podman is installed explicitly so that cephadm can resolve 'podman' from
+# PATH at startup; it runs in remote mode, forwarding all container operations
+# to the host daemon via the socket bind-mounted by container-run.sh.
+#
+# microdnf is the package manager available in ubi-minimal.
+RUN microdnf install -y \
+        # cephadm and all its declared RPM dependencies
+        cephadm \
+        # container engine client (remote mode via mounted socket)
         podman \
-    && dnf clean all \
-    && rm -rf /var/cache/dnf
-
-# Copy the cephadm sources into the image so the script is self-contained.
-# When building from the ceph.git tree the context root is the repo root.
-COPY src/cephadm/ /usr/share/cephadm/
-RUN ln -sf /usr/share/cephadm/cephadm.py /usr/sbin/cephadm \
-    && chmod 0755 /usr/sbin/cephadm
+    && microdnf clean all
 
 # cephadm always runs as root.
 USER root
