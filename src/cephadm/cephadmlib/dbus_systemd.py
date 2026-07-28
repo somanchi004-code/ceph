@@ -1,9 +1,9 @@
 # dbus_systemd.py - D-Bus interface to the systemd manager
 #
-# Provides a thin wrapper around the systemd1 D-Bus API so that cephadm can
-# query and control host systemd units without invoking the 'systemctl' binary
-# as a subprocess.  Using D-Bus instead of subprocess removes the need for
-# --pid=host (process inspection) and avoids mounting the systemd namespace
+# Provides a class-based wrapper around the systemd1 D-Bus API so that
+# cephadm can query and control host systemd units without invoking the
+# 'systemctl' binary as a subprocess.  Using D-Bus instead of subprocess
+# removes the need for --pid=host and avoids mounting the systemd namespace
 # inside the container.
 #
 # The interface follows the systemd D-Bus API specification:
@@ -13,7 +13,7 @@
 
 import functools
 import logging
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Optional, TypeVar
 
 logger = logging.getLogger()
 
@@ -24,155 +24,151 @@ _MANAGER_IFACE = 'org.freedesktop.systemd1.Manager'
 _UNIT_IFACE = 'org.freedesktop.systemd1.Unit'
 _PROPS_IFACE = 'org.freedesktop.DBus.Properties'
 
+_F = TypeVar('_F', bound=Callable[..., Any])
 
-@functools.lru_cache(maxsize=None)
-def _get_bus_and_manager() -> Tuple[object, object]:  # type: ignore[return]
-    """Return a cached (SystemBus, Manager proxy) pair for systemd1.
 
-    The connection is established once and reused.  If the cached connection
-    becomes stale (e.g. the bus daemon restarts), callers should catch
-    dbus.DBusException, call ``_get_bus_and_manager.cache_clear()``, and
-    retry — which forces a fresh connection to be established.
+def _dbus_method(fn: _F) -> _F:
+    """Decorator that retries a SystemdManager method once on a stale connection.
 
-    Raises ImportError if python3-dbus is not installed, or dbus.DBusException
-    on connection failure.
+    If the decorated method raises ``dbus.DBusException`` on the first call,
+    the shared connection is reset and the method is retried.  A second
+    failure propagates to the caller unchanged.
     """
-    import dbus  # noqa: PLC0415 (imported on demand to keep the module importable without dbus)
-    bus = dbus.SystemBus()
-    systemd = bus.get_object(_SYSTEMD_BUS_NAME, _SYSTEMD_OBJECT_PATH)
-    manager = dbus.Interface(systemd, dbus_interface=_MANAGER_IFACE)
-    return bus, manager
+    @functools.wraps(fn)
+    def wrapper(self: 'SystemdManager', *args: Any, **kwargs: Any) -> Any:
+        import dbus  # noqa: PLC0415
+        try:
+            return fn(self, *args, **kwargs)
+        except dbus.exceptions.DBusException:
+            self._reconnect()
+            return fn(self, *args, **kwargs)
+    return wrapper  # type: ignore[return-value]
 
 
-def _call_with_retry(fn: Callable[[], object]) -> object:
-    """Call *fn*, retrying once after clearing the connection cache.
+class SystemdManager:
+    """Singleton gateway to the org.freedesktop.systemd1 D-Bus service.
 
-    If the first attempt raises ``dbus.DBusException`` (e.g. stale connection),
-    the cached ``(bus, manager)`` pair is discarded and the call is retried
-    with a fresh connection.  A second failure propagates to the caller.
+    Use the module-level :func:`get_manager` factory to obtain the shared
+    instance; do not instantiate this class directly.
 
-    **Contract**: *fn* must call ``_get_bus_and_manager()`` internally on each
-    invocation so that the retry picks up the freshly-created connection after
-    ``cache_clear()``.  Closures that capture a ``manager`` reference from an
-    earlier call will not benefit from the retry.
+    All public methods map directly to the corresponding systemd Manager or
+    Unit D-Bus methods.  Each call retries once on a stale connection via the
+    ``@_dbus_method`` decorator.
     """
-    import dbus  # noqa: PLC0415
-    try:
-        return fn()
-    except dbus.exceptions.DBusException:
-        _get_bus_and_manager.cache_clear()
-        return fn()
+
+    def __init__(self) -> None:
+        self._connect()
+
+    def _connect(self) -> None:
+        import dbus  # noqa: PLC0415
+        self._bus = dbus.SystemBus()
+        systemd_obj = self._bus.get_object(_SYSTEMD_BUS_NAME, _SYSTEMD_OBJECT_PATH)
+        self._manager = dbus.Interface(systemd_obj, dbus_interface=_MANAGER_IFACE)
+
+    def _reconnect(self) -> None:
+        logger.debug('D-Bus connection stale; reconnecting to systemd1')
+        self._connect()
+
+    # ------------------------------------------------------------------
+    # Manager-level operations
+    # ------------------------------------------------------------------
+
+    @_dbus_method
+    def daemon_reload(self) -> None:
+        """Equivalent to: systemctl daemon-reload"""
+        self._manager.Reload()
+
+    # ------------------------------------------------------------------
+    # Unit lifecycle operations
+    # ------------------------------------------------------------------
+
+    @_dbus_method
+    def start_unit(self, unit_name: str, mode: str = 'replace') -> None:
+        """Equivalent to: systemctl start <unit_name>"""
+        self._manager.StartUnit(unit_name, mode)
+
+    @_dbus_method
+    def stop_unit(self, unit_name: str, mode: str = 'replace') -> None:
+        """Equivalent to: systemctl stop <unit_name>"""
+        self._manager.StopUnit(unit_name, mode)
+
+    @_dbus_method
+    def restart_unit(self, unit_name: str, mode: str = 'replace') -> None:
+        """Equivalent to: systemctl restart <unit_name>"""
+        self._manager.RestartUnit(unit_name, mode)
+
+    @_dbus_method
+    def reset_failed_unit(self, unit_name: str) -> None:
+        """Equivalent to: systemctl reset-failed <unit_name>"""
+        self._manager.ResetFailedUnit(unit_name)
+
+    # ------------------------------------------------------------------
+    # Unit file enablement
+    # ------------------------------------------------------------------
+
+    @_dbus_method
+    def enable_unit_file(self, unit_name: str) -> None:
+        """Equivalent to: systemctl enable <unit_name>"""
+        self._manager.EnableUnitFiles([unit_name], False, True)
+        self._manager.Reload()
+
+    @_dbus_method
+    def disable_unit_file(self, unit_name: str) -> None:
+        """Equivalent to: systemctl disable <unit_name>"""
+        self._manager.DisableUnitFiles([unit_name], False)
+        self._manager.Reload()
+
+    # ------------------------------------------------------------------
+    # Unit state queries
+    # ------------------------------------------------------------------
+
+    @_dbus_method
+    def is_active(self, unit_name: str) -> str:
+        """Return the ActiveState for *unit_name*.
+
+        Uses ``LoadUnit`` so that stopped-but-installed units return
+        'inactive' rather than raising a DBusException.
+        """
+        import dbus  # noqa: PLC0415
+        unit_path = self._manager.LoadUnit(unit_name)
+        unit_obj = self._bus.get_object(_SYSTEMD_BUS_NAME, unit_path)
+        props = dbus.Interface(unit_obj, dbus_interface=_PROPS_IFACE)
+        return str(props.Get(_UNIT_IFACE, 'ActiveState'))
+
+    @_dbus_method
+    def is_enabled(self, unit_name: str) -> Optional[str]:
+        """Return the UnitFileState for *unit_name*, or None if not found.
+
+        ``GetUnitFileState`` raises ``org.freedesktop.systemd1.NoSuchUnit``
+        when the unit file does not exist.  That error is treated as "not
+        installed" and returns None.  Any other DBusException (stale
+        connection, etc.) propagates so the ``@_dbus_method`` decorator can
+        retry.
+        """
+        import dbus  # noqa: PLC0415
+        try:
+            return str(self._manager.GetUnitFileState(unit_name))
+        except dbus.exceptions.DBusException as exc:
+            if 'NoSuchUnit' in str(exc) or 'org.freedesktop.DBus.Error.FileNotFound' in str(exc):
+                return None
+            raise
 
 
-def daemon_reload() -> None:
-    """Equivalent to: systemctl daemon-reload"""
-    def _do() -> None:
-        _bus, manager = _get_bus_and_manager()
-        manager.Reload()
-    _call_with_retry(_do)
+# ---------------------------------------------------------------------------
+# Module-level singleton factory
+# ---------------------------------------------------------------------------
+
+_manager_instance: Optional[SystemdManager] = None
 
 
-def start_unit(unit_name: str, mode: str = 'replace') -> None:
-    """Equivalent to: systemctl start <unit_name>
+def get_manager() -> SystemdManager:
+    """Return the process-wide :class:`SystemdManager` singleton.
 
-    mode: job mode – 'replace' (default), 'fail', 'isolate', etc.
+    The instance is created on the first call and reused thereafter.
+    Raises ``ImportError`` if python3-dbus is not installed, or
+    ``dbus.DBusException`` if the system bus is unreachable.
     """
-    def _do() -> None:
-        _bus, manager = _get_bus_and_manager()
-        manager.StartUnit(unit_name, mode)
-    _call_with_retry(_do)
-
-
-def stop_unit(unit_name: str, mode: str = 'replace') -> None:
-    """Equivalent to: systemctl stop <unit_name>"""
-    def _do() -> None:
-        _bus, manager = _get_bus_and_manager()
-        manager.StopUnit(unit_name, mode)
-    _call_with_retry(_do)
-
-
-def restart_unit(unit_name: str, mode: str = 'replace') -> None:
-    """Equivalent to: systemctl restart <unit_name>"""
-    def _do() -> None:
-        _bus, manager = _get_bus_and_manager()
-        manager.RestartUnit(unit_name, mode)
-    _call_with_retry(_do)
-
-
-def enable_unit_file(unit_name: str) -> None:
-    """Equivalent to: systemctl enable <unit_name>
-
-    Enables the single unit file and calls daemon-reload so the new symlink is
-    picked up.  The underlying D-Bus method accepts a list; this wrapper
-    provides the common single-unit convenience.
-    """
-    def _do() -> None:
-        _bus, manager = _get_bus_and_manager()
-        manager.EnableUnitFiles([unit_name], False, True)
-        manager.Reload()
-    _call_with_retry(_do)
-
-
-def disable_unit_file(unit_name: str) -> None:
-    """Equivalent to: systemctl disable <unit_name>
-
-    Disables the single unit file and calls daemon-reload.
-    """
-    def _do() -> None:
-        _bus, manager = _get_bus_and_manager()
-        manager.DisableUnitFiles([unit_name], False)
-        manager.Reload()
-    _call_with_retry(_do)
-
-
-def reset_failed_unit(unit_name: str) -> None:
-    """Equivalent to: systemctl reset-failed <unit_name>"""
-    def _do() -> None:
-        _bus, manager = _get_bus_and_manager()
-        manager.ResetFailedUnit(unit_name)
-    _call_with_retry(_do)
-
-
-def is_active(unit_name: str) -> str:
-    """Return the ActiveState property of the unit.
-
-    Possible values: 'active', 'reloading', 'inactive', 'failed',
-                     'activating', 'deactivating', 'maintenance'.
-
-    Returns 'unknown' when the unit is not found or D-Bus is unavailable.
-
-    Uses ``LoadUnit`` (rather than ``GetUnit``) so that units that are
-    installed but currently stopped are loaded transiently and their state
-    is returned as 'inactive' rather than 'unknown'.
-    """
-    import dbus  # noqa: PLC0415
-    try:
-        def _do() -> str:
-            bus, manager = _get_bus_and_manager()
-            # LoadUnit loads the unit into memory if needed (unlike GetUnit
-            # which only works for already-loaded units).
-            unit_path = manager.LoadUnit(unit_name)
-            unit_obj = bus.get_object(_SYSTEMD_BUS_NAME, unit_path)
-            props = dbus.Interface(unit_obj, dbus_interface=_PROPS_IFACE)
-            return str(props.Get(_UNIT_IFACE, 'ActiveState'))
-        return str(_call_with_retry(_do))
-    except dbus.exceptions.DBusException:
-        return 'unknown'
-
-
-def is_enabled(unit_name: str) -> Optional[str]:
-    """Return the UnitFileState for the unit file.
-
-    Possible values: 'enabled', 'enabled-runtime', 'linked', 'linked-runtime',
-                     'masked', 'masked-runtime', 'static', 'disabled', 'invalid'.
-
-    Returns None when the unit file is not found or D-Bus is unavailable.
-    """
-    import dbus  # noqa: PLC0415
-    try:
-        def _do() -> str:
-            _bus, manager = _get_bus_and_manager()
-            return str(manager.GetUnitFileState(unit_name))
-        return str(_call_with_retry(_do))
-    except dbus.exceptions.DBusException:
-        return None
+    global _manager_instance
+    if _manager_instance is None:
+        _manager_instance = SystemdManager()
+    return _manager_instance

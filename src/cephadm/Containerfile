@@ -1,14 +1,8 @@
 # Containerfile for running cephadm inside a container with minimal privileges.
 #
 # Build:
-#   podman build -t cephadm -f src/cephadm/Containerfile .
-#   docker build -t cephadm -f src/cephadm/Containerfile .
-#
-# Build with a specific Ceph release (fetches ceph-release RPM from download.ceph.com):
-#   podman build --build-arg CEPH_RELEASE=v20.2.1 -t cephadm -f src/cephadm/Containerfile .
-#
-# Use a different DNF binary (e.g. microdnf for ubi-minimal):
-#   podman build --build-arg DNF=microdnf -t cephadm -f src/cephadm/Containerfile .
+#   podman build --build-arg CEPH_RELEASE=squid -t cephadm -f src/cephadm/Containerfile .
+#   docker build --build-arg CEPH_RELEASE=squid -t cephadm -f src/cephadm/Containerfile .
 #
 # Run: see container-run.sh for the required flags and bind-mounts.
 #
@@ -20,11 +14,10 @@
 # Build arguments – all overridable at build time via --build-arg
 # ---------------------------------------------------------------------------
 
-# CEPH_RELEASE: Ceph release tag used to fetch the ceph-release RPM from
-# download.ceph.com (e.g. "v20.2.1").  When empty the ceph-release package is
-# not installed and the build relies on whatever repos are already enabled
-# (e.g. UBI + EPEL, or a locally configured mirror).
-ARG CEPH_RELEASE=""
+# CEPH_RELEASE: Ceph release name used to fetch the ceph-release RPM from
+# download.ceph.com (e.g. "squid", "reef").  Required – the cephadm package
+# cannot be found without configuring the Ceph repository first.
+ARG CEPH_RELEASE
 
 # DNF: package manager binary available in the base image.
 #   "dnf"      – standard DNF (default; available in ubi10/ubi:latest)
@@ -32,7 +25,6 @@ ARG CEPH_RELEASE=""
 ARG DNF="dnf"
 
 # DNF_OPTS: extra flags forwarded to every DNF invocation.
-# Example: "--setopt=install_weak_deps=False --nodocs"
 ARG DNF_OPTS="--setopt=install_weak_deps=False --nodocs"
 
 # RHEL_MAJOR: RHEL/CentOS major version used to select the correct
@@ -47,30 +39,15 @@ ARG DNF
 ARG DNF_OPTS
 ARG RHEL_MAJOR
 
-# Install the Ceph release repository package when CEPH_RELEASE is set.
-# The package configures the official download.ceph.com repos so that
-# "cephadm" can be found by name.  The Ceph GPG key is imported first so
-# that RPM signature verification succeeds on a fresh base image.
-# Skip this step when CEPH_RELEASE is empty and rely on pre-configured
-# repos (e.g. during CI or with a local mirror).
-RUN if [ -n "${CEPH_RELEASE}" ]; then \
-        ${DNF} install -y ${DNF_OPTS} gnupg2 curl \
-        && curl -fsSL https://download.ceph.com/keys/release.asc -o /tmp/ceph-release.asc \
-        && gpg --import /tmp/ceph-release.asc \
-        && FINGERPRINT=$(gpg --with-colons --fingerprint "Ceph Release Key" 2>/dev/null \
-               | awk -F: '/^fpr:/{print $10; exit}') \
-        && EXPECTED="08B73419AC32B4E966C1A330E84AC2C0460F3994" \
-        && if [ "${FINGERPRINT}" != "${EXPECTED}" ]; then \
-               echo "ERROR: Ceph GPG fingerprint mismatch: got ${FINGERPRINT}, expected ${EXPECTED}" >&2; \
-               exit 1; \
-           fi \
-        && gpg --dearmor /tmp/ceph-release.asc > /etc/pki/rpm-gpg/RPM-GPG-KEY-CEPH \
-        && rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-CEPH \
-        && RPM_URL="https://download.ceph.com/rpm-${CEPH_RELEASE}/el${RHEL_MAJOR}/noarch/ceph-release-1-0.el${RHEL_MAJOR}.noarch.rpm" \
-        && ${DNF} install -y ${DNF_OPTS} "${RPM_URL}" \
-        && ${DNF} clean all \
-        && rm -f /tmp/ceph-release.asc; \
-    fi
+# Install the Ceph release repository package so that the cephadm RPM can be
+# found by name.  The Ceph GPG key is imported first so that RPM signature
+# verification succeeds on a fresh base image.
+RUN ${DNF} install -y ${DNF_OPTS} curl \
+    && RPM_URL="https://download.ceph.com/rpm-${CEPH_RELEASE}/el${RHEL_MAJOR}/noarch/ceph-release-1-0.el${RHEL_MAJOR}.noarch.rpm" \
+    && curl -fsSL https://download.ceph.com/keys/release.asc \
+       | rpm --import /dev/stdin \
+    && ${DNF} install -y ${DNF_OPTS} "${RPM_URL}" \
+    && ${DNF} clean all
 
 # Install cephadm (all RPM-declared dependencies are pulled in automatically)
 # and podman (needed by cephadm to resolve 'podman' from PATH; runs in remote
