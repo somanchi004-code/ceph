@@ -1,174 +1,120 @@
-# dbus_systemd.py - D-Bus interface to the systemd manager
-#
-# Provides a class-based wrapper around the systemd1 D-Bus API so that
-# cephadm can query and control host systemd units without invoking the
-# 'systemctl' binary as a subprocess.  Using D-Bus instead of subprocess
-# removes the need for --pid=host and avoids mounting the systemd namespace
-# inside the container.
-#
-# The interface follows the systemd D-Bus API specification:
-#   https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html
-#
-# Requires: python3-dbus (dbus-python)
+"""D-Bus interface to the org.freedesktop.systemd1 manager."""
 
 import functools
 import logging
-from typing import Any, Callable, Optional, TypeVar
+from typing import Callable, Optional, TypeVar
 
 logger = logging.getLogger()
 
-# D-Bus constants for the systemd1 manager object.
+# python3-dbus (dbus-python) is an optional runtime dependency.
+# All code that uses the `dbus` name is guarded via SystemdManager.get(),
+# which raises ImportError early when the package is absent.
+try:
+    import dbus
+    import dbus.exceptions
+    _DBUS_AVAILABLE = True
+except ImportError:
+    _DBUS_AVAILABLE = False
+
 _SYSTEMD_BUS_NAME = 'org.freedesktop.systemd1'
 _SYSTEMD_OBJECT_PATH = '/org/freedesktop/systemd1'
 _MANAGER_IFACE = 'org.freedesktop.systemd1.Manager'
 _UNIT_IFACE = 'org.freedesktop.systemd1.Unit'
 _PROPS_IFACE = 'org.freedesktop.DBus.Properties'
 
-_F = TypeVar('_F', bound=Callable[..., Any])
+_DISCONNECTED_ERROR = 'org.freedesktop.DBus.Error.Disconnected'
+
+_R = TypeVar('_R')
 
 
-def _dbus_method(fn: _F) -> _F:
-    """Decorator that retries a SystemdManager method once on a stale connection.
-
-    If the decorated method raises ``dbus.DBusException`` on the first call,
-    the shared connection is reset and the method is retried.  A second
-    failure propagates to the caller unchanged.
-    """
+def retry_connection(fn: Callable[..., _R]) -> Callable[..., _R]:
+    """Reconnect and retry once if the D-Bus transport is disconnected."""
     @functools.wraps(fn)
-    def wrapper(self: 'SystemdManager', *args: Any, **kwargs: Any) -> Any:
-        import dbus  # noqa: PLC0415
+    def wrapper(self: 'SystemdManager', *args: object, **kwargs: object) -> _R:
         try:
             return fn(self, *args, **kwargs)
-        except dbus.exceptions.DBusException:
-            self._reconnect()
+        except Exception as exc:
+            # Only reconnect for transport-level disconnections, not for
+            # application-level errors like NoSuchUnit.
+            dbus_name = getattr(exc, 'get_dbus_name', lambda: '')()
+            if dbus_name != _DISCONNECTED_ERROR:
+                raise
+            self._connect()
             return fn(self, *args, **kwargs)
     return wrapper  # type: ignore[return-value]
 
 
 class SystemdManager:
-    """Singleton gateway to the org.freedesktop.systemd1 D-Bus service.
+    """Singleton gateway to the org.freedesktop.systemd1 D-Bus service."""
 
-    Use the module-level :func:`get_manager` factory to obtain the shared
-    instance; do not instantiate this class directly.
-
-    All public methods map directly to the corresponding systemd Manager or
-    Unit D-Bus methods.  Each call retries once on a stale connection via the
-    ``@_dbus_method`` decorator.
-    """
+    _instance: Optional['SystemdManager'] = None
 
     def __init__(self) -> None:
         self._connect()
 
+    @classmethod
+    def get(cls) -> 'SystemdManager':
+        if not _DBUS_AVAILABLE:
+            raise ImportError(
+                'python3-dbus is required for D-Bus systemd integration'
+            )
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
     def _connect(self) -> None:
-        import dbus  # noqa: PLC0415
-        self._bus = dbus.SystemBus()
+        self._bus = dbus.SystemBus()  # type: ignore[name-defined]
         systemd_obj = self._bus.get_object(_SYSTEMD_BUS_NAME, _SYSTEMD_OBJECT_PATH)
-        self._manager = dbus.Interface(systemd_obj, dbus_interface=_MANAGER_IFACE)
+        self._manager = dbus.Interface(systemd_obj, dbus_interface=_MANAGER_IFACE)  # type: ignore[name-defined]
 
-    def _reconnect(self) -> None:
-        logger.debug('D-Bus connection stale; reconnecting to systemd1')
-        self._connect()
-
-    # ------------------------------------------------------------------
-    # Manager-level operations
-    # ------------------------------------------------------------------
-
-    @_dbus_method
+    @retry_connection
     def daemon_reload(self) -> None:
-        """Equivalent to: systemctl daemon-reload"""
         self._manager.Reload()
 
-    # ------------------------------------------------------------------
-    # Unit lifecycle operations
-    # ------------------------------------------------------------------
-
-    @_dbus_method
+    @retry_connection
     def start_unit(self, unit_name: str, mode: str = 'replace') -> None:
-        """Equivalent to: systemctl start <unit_name>"""
         self._manager.StartUnit(unit_name, mode)
 
-    @_dbus_method
+    @retry_connection
     def stop_unit(self, unit_name: str, mode: str = 'replace') -> None:
-        """Equivalent to: systemctl stop <unit_name>"""
         self._manager.StopUnit(unit_name, mode)
 
-    @_dbus_method
+    @retry_connection
     def restart_unit(self, unit_name: str, mode: str = 'replace') -> None:
-        """Equivalent to: systemctl restart <unit_name>"""
         self._manager.RestartUnit(unit_name, mode)
 
-    @_dbus_method
+    @retry_connection
     def reset_failed_unit(self, unit_name: str) -> None:
-        """Equivalent to: systemctl reset-failed <unit_name>"""
         self._manager.ResetFailedUnit(unit_name)
 
-    # ------------------------------------------------------------------
-    # Unit file enablement
-    # ------------------------------------------------------------------
-
-    @_dbus_method
+    @retry_connection
     def enable_unit_file(self, unit_name: str) -> None:
-        """Equivalent to: systemctl enable <unit_name>"""
         self._manager.EnableUnitFiles([unit_name], False, True)
         self._manager.Reload()
 
-    @_dbus_method
+    @retry_connection
     def disable_unit_file(self, unit_name: str) -> None:
-        """Equivalent to: systemctl disable <unit_name>"""
         self._manager.DisableUnitFiles([unit_name], False)
         self._manager.Reload()
 
-    # ------------------------------------------------------------------
-    # Unit state queries
-    # ------------------------------------------------------------------
-
-    @_dbus_method
+    @retry_connection
     def is_active(self, unit_name: str) -> str:
-        """Return the ActiveState for *unit_name*.
-
-        Uses ``LoadUnit`` so that stopped-but-installed units return
-        'inactive' rather than raising a DBusException.
-        """
-        import dbus  # noqa: PLC0415
+        """Return the ActiveState for *unit_name* using LoadUnit so stopped units return 'inactive'."""
         unit_path = self._manager.LoadUnit(unit_name)
         unit_obj = self._bus.get_object(_SYSTEMD_BUS_NAME, unit_path)
-        props = dbus.Interface(unit_obj, dbus_interface=_PROPS_IFACE)
+        props = dbus.Interface(unit_obj, dbus_interface=_PROPS_IFACE)  # type: ignore[name-defined]
         return str(props.Get(_UNIT_IFACE, 'ActiveState'))
 
-    @_dbus_method
+    @retry_connection
     def is_enabled(self, unit_name: str) -> Optional[str]:
-        """Return the UnitFileState for *unit_name*, or None if not found.
-
-        ``GetUnitFileState`` raises ``org.freedesktop.systemd1.NoSuchUnit``
-        when the unit file does not exist.  That error is treated as "not
-        installed" and returns None.  Any other DBusException (stale
-        connection, etc.) propagates so the ``@_dbus_method`` decorator can
-        retry.
-        """
-        import dbus  # noqa: PLC0415
+        """Return the UnitFileState for *unit_name*, or None if the unit file does not exist."""
         try:
             return str(self._manager.GetUnitFileState(unit_name))
-        except dbus.exceptions.DBusException as exc:
-            if 'NoSuchUnit' in str(exc) or 'org.freedesktop.DBus.Error.FileNotFound' in str(exc):
+        except Exception as exc:
+            name = getattr(exc, 'get_dbus_name', lambda: '')()
+            if name in (
+                'org.freedesktop.systemd1.NoSuchUnit',
+                'org.freedesktop.DBus.Error.FileNotFound',
+            ):
                 return None
             raise
-
-
-# ---------------------------------------------------------------------------
-# Module-level singleton factory
-# ---------------------------------------------------------------------------
-
-_manager_instance: Optional[SystemdManager] = None
-
-
-def get_manager() -> SystemdManager:
-    """Return the process-wide :class:`SystemdManager` singleton.
-
-    The instance is created on the first call and reused thereafter.
-    Raises ``ImportError`` if python3-dbus is not installed, or
-    ``dbus.DBusException`` if the system bus is unreachable.
-    """
-    global _manager_instance
-    if _manager_instance is None:
-        _manager_instance = SystemdManager()
-    return _manager_instance
